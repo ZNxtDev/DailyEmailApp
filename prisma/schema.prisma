@@ -1,0 +1,186 @@
+// ProfileEmail — Prisma 7 schema
+// Runtime uses the node-postgres driver adapter (see src/lib/prisma.ts).
+// Migration connection + seed are configured in prisma.config.ts.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum DigestFrequency {
+  DAILY
+  WEEKLY
+}
+
+enum ProfileStatus {
+  ACTIVE
+  PAUSED
+}
+
+enum DigestStatus {
+  PENDING
+  SENT
+  FAILED
+  SKIPPED
+}
+
+enum BillingPlan {
+  FREE
+  PRO
+}
+
+/// One row per authenticated user. `id` equals Supabase `auth.users.id`.
+model Profile {
+  id          String          @id @db.Uuid
+  displayName String?         @map("display_name")
+  avatarUrl   String?         @map("avatar_url")
+  timezone    String          @default("UTC")
+  sendHour    Int             @default(7) @map("send_hour")
+  frequency   DigestFrequency @default(WEEKLY)
+  status      ProfileStatus   @default(ACTIVE)
+  createdAt   DateTime        @default(now()) @map("created_at")
+  updatedAt   DateTime        @updatedAt @map("updated_at")
+
+  topics              UserTopic[]
+  sources             UserSource[]
+  digestRuns          DigestRun[]
+  billingCustomer     BillingCustomer?
+  billingSubscription BillingSubscription?
+
+  @@map("profiles")
+}
+
+/// Curated catalog of topics (public read).
+model Topic {
+  id          String      @id @default(cuid())
+  slug        String      @unique
+  name        String
+  description String?
+  createdAt   DateTime    @default(now()) @map("created_at")
+  sources     Source[]
+  users       UserTopic[]
+
+  @@map("topics")
+}
+
+/// Curated RSS/Atom sources, grouped under a topic (public read).
+model Source {
+  id          String        @id @default(cuid())
+  topicId     String        @map("topic_id")
+  name        String
+  feedUrl     String        @map("feed_url")
+  homepageUrl String?       @map("homepage_url")
+  active      Boolean       @default(true)
+  createdAt   DateTime      @default(now()) @map("created_at")
+  topic       Topic         @relation(fields: [topicId], references: [id], onDelete: Cascade)
+  items       ContentItem[]
+
+  @@unique([topicId, feedUrl])
+  @@map("sources")
+}
+
+/// User ↔ Topic selection (m:n).
+model UserTopic {
+  userId    String   @map("user_id") @db.Uuid
+  topicId   String   @map("topic_id")
+  createdAt DateTime @default(now()) @map("created_at")
+  profile   Profile  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  topic     Topic    @relation(fields: [topicId], references: [id], onDelete: Cascade)
+
+  @@id([userId, topicId])
+  @@map("user_topics")
+}
+
+/// Pro-only custom feeds added by a user.
+model UserSource {
+  id        String   @id @default(cuid())
+  userId    String   @map("user_id") @db.Uuid
+  feedUrl   String   @map("feed_url")
+  title     String?
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now()) @map("created_at")
+  profile   Profile  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, feedUrl])
+  @@map("user_sources")
+}
+
+/// Cached, deduplicated feed items (reused across users).
+model ContentItem {
+  id          String    @id @default(cuid())
+  sourceId    String    @map("source_id")
+  guid        String
+  title       String
+  url         String
+  summary     String?
+  author      String?
+  publishedAt DateTime? @map("published_at")
+  fetchedAt   DateTime  @default(now()) @map("fetched_at")
+  source      Source    @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+
+  @@unique([sourceId, guid])
+  @@index([publishedAt])
+  @@map("content_items")
+}
+
+/// One digest delivery per user per day (idempotency via @@unique).
+model DigestRun {
+  id            String       @id @default(cuid())
+  userId        String       @map("user_id") @db.Uuid
+  runDate       DateTime     @map("run_date") @db.Date
+  status        DigestStatus @default(PENDING)
+  itemCount     Int          @default(0) @map("item_count")
+  resendEmailId String?      @map("resend_email_id")
+  error         String?
+  createdAt     DateTime     @default(now()) @map("created_at")
+  sentAt        DateTime?    @map("sent_at")
+  profile       Profile      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items         DigestItem[]
+
+  @@unique([userId, runDate])
+  @@map("digest_runs")
+}
+
+/// Snapshot of the items included in a sent digest.
+model DigestItem {
+  id          String    @id @default(cuid())
+  digestRunId String    @map("digest_run_id")
+  title       String
+  url         String
+  sourceName  String    @map("source_name")
+  summary     String?
+  publishedAt DateTime? @map("published_at")
+  digestRun   DigestRun @relation(fields: [digestRunId], references: [id], onDelete: Cascade)
+
+  @@map("digest_items")
+}
+
+/// Stripe customer mapping.
+model BillingCustomer {
+  userId           String   @id @map("user_id") @db.Uuid
+  stripeCustomerId String   @unique @map("stripe_customer_id")
+  createdAt        DateTime @default(now()) @map("created_at")
+  profile          Profile  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("billing_customers")
+}
+
+/// Subscription state synced from Stripe webhooks (source of truth for entitlements).
+model BillingSubscription {
+  userId               String      @id @map("user_id") @db.Uuid
+  stripeSubscriptionId String?     @unique @map("stripe_subscription_id")
+  stripeCustomerId     String?     @map("stripe_customer_id")
+  priceId              String?     @map("price_id")
+  status               String      @default("inactive")
+  plan                 BillingPlan @default(FREE)
+  currentPeriodEnd     DateTime?   @map("current_period_end")
+  cancelAtPeriodEnd    Boolean     @default(false) @map("cancel_at_period_end")
+  updatedAt            DateTime    @updatedAt @map("updated_at")
+  profile              Profile     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("billing_subscriptions")
+}
